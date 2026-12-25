@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mojitto
 // @namespace    local.mojitto
-// @version      0.10.0
+// @version      0.11.0
 // @description  入力欄に翻訳候補を表示するMojitto。
 // @match        *://*/*
 // @run-at       document-idle
@@ -76,7 +76,7 @@
             return translator;
         }
 
-        return async function translate(text) {
+        const translate = async function translate(text) {
             if (!text ? .trim()) {
                 return {
                     translated: "",
@@ -109,6 +109,22 @@
                 targetLanguage
             };
         };
+
+        translate.between = async function between(text, source, target, onChunk = () => {}) {
+            const translator = await getTranslator(source, target);
+            if (typeof translator.translateStreaming === "function") {
+                let output = "";
+                const stream = translator.translateStreaming(String(text || ""));
+                for await (const chunk of stream) {
+                    output += String(chunk ? ? "");
+                    onChunk(output);
+                }
+                return output;
+            }
+            return await translator.translate(String(text || ""));
+        };
+
+        return translate;
     }
 
     // ============================================================
@@ -1013,7 +1029,15 @@
                         to { box-shadow: 0 5px 25px rgba(139,92,246,.38); }
                     }
                     .english-polish-title { font-weight: 700; margin-bottom: 8px; }
-                    .english-polish-suggestion { padding: 9px; border: 1px solid #dbe3f0; border-radius: 7px; background: #f8fafc; white-space: pre-wrap; }
+                    .english-polish-toolbar { display:flex; align-items:center; gap:8px; margin:0 0 9px; }
+                    .english-polish-engine { min-width:0; max-width:100%; padding:5px 7px; border:1px solid #cbd5e1; border-radius:6px; background:#fff; color:#172033; font:inherit; font-size:12px; }
+                    .english-polish-suggestion { display:grid; gap:7px; }
+                    .diff-legend { color:#64748b; font-size:10px; margin:0 0 1px; }
+                    .diff-row { display:grid; grid-template-columns:54px minmax(0,1fr); gap:7px; align-items:start; padding:8px; border:1px solid #dbe3f0; border-radius:7px; background:#f8fafc; }
+                    .diff-label { color:#64748b; font-size:11px; font-weight:700; padding-top:1px; }
+                    .diff-text { white-space:pre-wrap; overflow-wrap:anywhere; }
+                    .diff-removed { background:#fee2e2; color:#991b1b; text-decoration:line-through; border-radius:2px; }
+                    .diff-added { background:#dcfce7; color:#166534; border-radius:2px; font-weight:600; }
                     .english-polish-explanation { margin-top: 8px; color: #475569; white-space: pre-wrap; }
                     .english-polish-timing { margin-top: 8px; color: #64748b; font-size: 11px; font-variant-numeric: tabular-nums; }
                     .english-polish-actions { display: flex; gap: 6px; margin-top: 10px; }
@@ -1031,7 +1055,7 @@
                             <span class="toolbar-label" aria-live="polite">🌐 -- → -- (0 words → 0文字)</span>
                         </div>
                         <div class="toolbar-actions is-visible" aria-label="翻訳結果の操作">
-                            <button type="button" data-action="replace" title="翻訳結果で入力欄を置き換える" aria-label="翻訳結果で置き換える">✅</button>
+                            <button type="button" data-action="replace" title="翻訳結果で入力欄を置き換える" aria-label="翻訳結果で置き換える">✅️</button>
                             <button type="button" data-action="copy" title="翻訳結果をクリップボードにコピー" aria-label="翻訳結果をコピー">📋</button>
                         </div>
                     </div>
@@ -1042,11 +1066,21 @@
                 </div>
                 <section class="english-polish" aria-live="polite">
                     <div class="english-polish-title">✨ より自然な英語表現</div>
-                    <div class="english-polish-suggestion"></div>
+                    <div class="english-polish-toolbar">
+                        <label for="polish-engine-select">エンジン</label>
+                        <select id="polish-engine-select" class="english-polish-engine" aria-label="英文添削エンジン">
+                            <option value="roundtrip">翻訳往復（高速・既定）</option>
+                            <option value="gemini">Gemini Nano（AI添削）</option>
+                        </select>
+                    </div>
+                    <div class="english-polish-suggestion">
+                        <div class="diff-row"><span class="diff-label">変更前</span><div class="diff-text diff-before"></div></div>
+                        <div class="diff-row"><span class="diff-label">変更後</span><div class="diff-text diff-after"></div></div>
+                    </div>
                     <div class="english-polish-explanation"></div>
                     <div class="english-polish-timing" aria-live="polite"></div>
                     <div class="english-polish-actions">
-                        <button type="button" data-action="apply-polish" title="改善した英文に置き換える">✅</button>
+                        <button type="button" data-action="apply-polish" title="改善した英文に置き換える">✅️</button>
                         <button type="button" data-action="copy-polish" title="改善した英文をコピー">📋</button>
                     </div>
                 </section>
@@ -1067,8 +1101,24 @@
             this.preview = this.shadow.querySelector(".preview");
             this.englishPolishPanel = this.shadow.querySelector(".english-polish");
             this.polishSuggestionNode = this.shadow.querySelector(".english-polish-suggestion");
-            this.polishSuggestionNode = this.shadow.querySelector(".english-polish-suggestion");
+            this.polishBeforeNode = this.shadow.querySelector(".diff-before");
+            this.polishAfterNode = this.shadow.querySelector(".diff-after");
+            this.polishEngineSelect = this.shadow.querySelector("#polish-engine-select");
             this.lastPolish = null;
+            this.lastPolishOriginal = "";
+            try {
+                this.polishEngineSelect.value = localStorage.getItem("mojitto.polishEngine") || "roundtrip";
+            } catch (_) {
+                this.polishEngineSelect.value = "roundtrip";
+            }
+            this.polishEngineSelect.addEventListener("change", () => {
+                try {
+                    localStorage.setItem("mojitto.polishEngine", this.polishEngineSelect.value);
+                } catch (_) {}
+                const adapter = this.inputManager.getActive() || this.currentAdapter;
+                const source = this.lastPolishOriginal || adapter ? .getValue ? .() || "";
+                if (source.trim() && this.detectedSource === "En") this.runEnglishPolish(source);
+            });
 
             this.shadow.addEventListener("click", event => {
                 const button = event.target.closest("button[data-action]");
@@ -1170,16 +1220,86 @@
         }
 
 
-        showEnglishPolish(suggestion, explanation, changes = [], loading = false, elapsedMs = null) {
+        renderEnglishPolishDiff(original, revised) {
+            if (!this.polishBeforeNode || !this.polishAfterNode) return;
+            const tokenize = value => String(value || "").match(/\s+|[\p{L}\p{N}_’'-]+|[^\s]/gu) || [];
+            const a = tokenize(original),
+                b = tokenize(revised);
+            const n = a.length,
+                m = b.length;
+            if (n * m > 90000) {
+                this.polishBeforeNode.textContent = original;
+                this.polishAfterNode.textContent = revised;
+                return;
+            }
+            const dp = Array.from({
+                length: n + 1
+            }, () => new Uint16Array(m + 1));
+            for (let i = n - 1; i >= 0; i--) {
+                for (let j = m - 1; j >= 0; j--) {
+                    dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+                }
+            }
+            const ops = [];
+            let i = 0,
+                j = 0;
+            while (i < n && j < m) {
+                if (a[i] === b[j]) {
+                    ops.push({
+                        type: "same",
+                        token: a[i]
+                    });
+                    i++;
+                    j++;
+                } else if (dp[i + 1][j] >= dp[i][j + 1]) ops.push({
+                    type: "removed",
+                    token: a[i++]
+                });
+                else ops.push({
+                    type: "added",
+                    token: b[j++]
+                });
+            }
+            while (i < n) ops.push({
+                type: "removed",
+                token: a[i++]
+            });
+            while (j < m) ops.push({
+                type: "added",
+                token: b[j++]
+            });
+
+            const append = (container, type, token) => {
+                if (type === "same" || /^\s+$/u.test(token)) container.appendChild(document.createTextNode(token));
+                else {
+                    const span = document.createElement("span");
+                    span.className = type === "removed" ? "diff-removed" : "diff-added";
+                    span.textContent = token;
+                    container.appendChild(span);
+                }
+            };
+            this.polishBeforeNode.replaceChildren();
+            this.polishAfterNode.replaceChildren();
+            for (const op of ops) {
+                if (op.type !== "added") append(this.polishBeforeNode, op.type, op.token);
+                if (op.type !== "removed") append(this.polishAfterNode, op.type, op.token);
+            }
+            if (String(original) === String(revised)) {
+                this.polishBeforeNode.textContent = original;
+                this.polishAfterNode.textContent = revised;
+            }
+        }
+
+        showEnglishPolish(suggestion, explanation, changes = [], loading = false, elapsedMs = null, engineLabel = null) {
             if (!this.englishPolishPanel) return;
-            this.lastPolish = loading ? null : String(suggestion || "");
-            this.polishSuggestionNode.textContent = suggestion;
-            // 解説は短い本文だけを表示し、「変更ポイント」は表示しない。
+            if (!loading) this.lastPolish = String(suggestion || "");
+            this.renderEnglishPolishDiff(this.lastPolishOriginal, loading ? this.lastPolishOriginal : (suggestion || ""));
             this.englishPolishPanel.querySelector(".english-polish-explanation").textContent = explanation || "";
             const timingNode = this.englishPolishPanel.querySelector(".english-polish-timing");
+            const engine = engineLabel || (this.polishEngineSelect ? .value === "gemini" ? "Gemini Nano" : "翻訳往復");
             timingNode.textContent = loading ?
-                "Gemini Nano が応答中…" :
-                (Number.isFinite(elapsedMs) ? `Gemini Nano 応答時間: ${(elapsedMs / 1000).toFixed(2)}秒` : "");
+                (explanation || "処理中…") :
+                (Number.isFinite(elapsedMs) ? `${engine} 応答時間: ${(elapsedMs / 1000).toFixed(2)}秒` : engine);
             this.englishPolishPanel.classList.toggle("is-loading", !!loading);
             this.englishPolishPanel.querySelector(".english-polish-actions").style.display = loading ? "none" : "flex";
             this.englishPolishPanel.style.display = "block";
@@ -1188,10 +1308,47 @@
 
         updateEnglishPolishStream(suggestion, explanation) {
             if (!this.englishPolishPanel) return;
-            this.polishSuggestionNode = this.polishSuggestionNode || this.englishPolishPanel.querySelector(".english-polish-suggestion");
-            this.polishSuggestionNode.textContent = suggestion || "";
+            this.renderEnglishPolishDiff(this.lastPolishOriginal, suggestion || "");
             this.englishPolishPanel.querySelector(".english-polish-explanation").textContent = explanation || "";
             this.englishPolishPanel.style.display = "block";
+        }
+
+        async runEnglishPolish(sourceText) {
+            const input = String(sourceText || "").trim();
+            if (!input) return;
+            this.lastPolishOriginal = input;
+            const requestId = ++this.liveRequestId;
+            const startedAt = performance.now();
+            const engine = this.polishEngineSelect ? .value || "roundtrip";
+            this.lastPolish = null;
+            this.showEnglishPolish("", engine === "roundtrip" ? "英語 → 日本語 → 英語に翻訳中…" : "Gemini Nanoで英文を確認しています…", [], true);
+
+            try {
+                if (engine === "roundtrip") {
+                    const provider = CONFIG.translationProvider;
+                    if (typeof provider !== "function" || typeof provider.between !== "function") {
+                        throw new Error("Chrome Translator APIが利用できません。対応するChromeでお試しください。");
+                    }
+                    const japanese = await provider.between(input, "en", "ja");
+                    if (requestId !== this.liveRequestId) return;
+                    const backToEnglish = await provider.between(japanese, "ja", "en", partial => {
+                        if (requestId !== this.liveRequestId) return;
+                        this.updateEnglishPolishStream(partial, "日本語を経由して英語に再翻訳中…");
+                    });
+                    if (requestId !== this.liveRequestId) return;
+                    this.showEnglishPolish(backToEnglish, "", [], false, performance.now() - startedAt, "翻訳往復");
+                } else {
+                    const polish = await improveEnglishWithGeminiNano(input, (suggestion, explanation) => {
+                        if (requestId !== this.liveRequestId) return;
+                        this.updateEnglishPolishStream(suggestion, explanation);
+                    });
+                    if (requestId !== this.liveRequestId || !polish) return;
+                    this.showEnglishPolish(polish.improved, polish.explanation, [], false, polish.elapsedMs, "Gemini Nano");
+                }
+            } catch (error) {
+                if (requestId !== this.liveRequestId || error ? .name === "AbortError") return;
+                this.showEnglishPolish(input, error ? .message || "英文を改善できませんでした。", [], false, performance.now() - startedAt, engine === "roundtrip" ? "翻訳往復" : "Gemini Nano");
+            }
         }
 
         hideEnglishPolish() {
@@ -1508,12 +1665,10 @@
                     temperature: 0.1,
                     topK: 1,
                     maxOutputTokens: 96,
-                    /*
                     initialPrompts: [{
                         role: "system",
                         content: "Polish English briefly. Preserve meaning and tone. Explain briefly in Japanese."
                     }]
-                    */
                 });
             })().catch(error => {
                 geminiNanoSessionPromise = null;
@@ -1676,17 +1831,7 @@
                 toolbar.setDetectedLanguage(result.sourceLanguage);
 
                 if (String(result.sourceLanguage || "").toLowerCase().startsWith("en")) {
-                    toolbar.showEnglishPolish("英文を確認しています…", "より自然な表現を考えています。", [], true);
-                    improveEnglishWithGeminiNano(sourceText, (suggestion, explanation) => {
-                        if (requestId !== toolbar.liveRequestId) return;
-                        toolbar.updateEnglishPolishStream(suggestion, explanation);
-                    }).then(polish => {
-                        if (requestId !== toolbar.liveRequestId || !polish) return;
-                        toolbar.showEnglishPolish(polish.improved, polish.explanation, [], false, polish.elapsedMs);
-                    }).catch(error => {
-                        if (requestId !== toolbar.liveRequestId || error ? .name === "AbortError") return;
-                        toolbar.showEnglishPolish("英文改善を利用できません", error ? .message || "Gemini Nanoの初期化に失敗しました。");
-                    });
+                    toolbar.runEnglishPolish(sourceText);
                 } else {
                     toolbar.hideEnglishPolish();
                 }
@@ -1777,7 +1922,7 @@
         // 開発者がConsoleから状態を確認できるようにする。
         // ページ側の既存変数との衝突を避けるため、専用の名前空間を使う。
         window.__MOJITTO__ = {
-            version: "0.7.0",
+            version: "0.11.0",
             config: CONFIG,
             siteActivation: SiteActivation,
             inputManager,
