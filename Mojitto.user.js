@@ -1,11 +1,14 @@
 // ==UserScript==
-// @name         Input Extension Layer
-// @namespace    local.input-extension-layer
-// @version      0.3.0
-// @description  Webページ上の入力欄を検出し、共通ツールバーと拡張機能を追加する。
+// @name         Mojitto
+// @namespace    local.mojitto
+// @version      0.10.0
+// @description  入力欄に翻訳候補を表示するMojitto。
 // @match        *://*/*
 // @run-at       document-idle
-// @grant        none
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @grant        GM_unregisterMenuCommand
 // ==/UserScript==
 
 (() => {
@@ -163,7 +166,55 @@
         }),
     };
 
+
     // ============================================================
+    // 01.5 SITE ACTIVATION
+    // ============================================================
+
+    // 有効化したサイトのoriginだけを保存。入力本文は保存しない。
+    // Tampermonkey storageを使い、サイトごとの設定を複数サイト間で共有する。
+    const SITE_STORAGE_KEY = "mojitto.enabledOrigins";
+
+    const SiteActivation = {
+        getCurrentOrigin() {
+            return window.location.origin;
+        },
+        getEnabledOrigins() {
+            try {
+                const value = typeof GM_getValue === "function" ?
+                    GM_getValue(SITE_STORAGE_KEY, []) :
+                    JSON.parse(localStorage.getItem(SITE_STORAGE_KEY) || "[]");
+                return Array.isArray(value) ? value.filter(v => typeof v === "string") : [];
+            } catch (error) {
+                console.warn("[Mojitto] サイト設定を読み込めませんでした。", error);
+                return [];
+            }
+        },
+        isEnabled() {
+            return this.getEnabledOrigins().includes(this.getCurrentOrigin());
+        },
+        setCurrentSiteEnabled(enabled) {
+            const origins = new Set(this.getEnabledOrigins());
+            if (enabled) origins.add(this.getCurrentOrigin());
+            else origins.delete(this.getCurrentOrigin());
+            try {
+                const value = [...origins];
+                if (typeof GM_setValue === "function") GM_setValue(SITE_STORAGE_KEY, value);
+                else localStorage.setItem(SITE_STORAGE_KEY, JSON.stringify(value));
+                return true;
+            } catch (error) {
+                console.warn("[Mojitto] サイト設定を保存できませんでした。", error);
+                return false;
+            }
+        },
+        enableCurrentSite() {
+            return this.setCurrentSiteEnabled(true);
+        },
+        disableCurrentSite() {
+            return this.setCurrentSiteEnabled(false);
+        }
+    };
+
     // 02. LOGGER
     // ============================================================
 
@@ -176,7 +227,7 @@
     const Logger = {
         _write(level, message, data) {
             if (!CONFIG.debug && level === "debug") return;
-            const prefix = `[InputExtension][${level.toUpperCase()}]`;
+            const prefix = `[Mojitto][${level.toUpperCase()}]`;
             if (data === undefined) {
                 console[level === "debug" ? "log" : level](prefix, message);
             } else {
@@ -740,15 +791,49 @@
             this.liveRequestId = 0;
             this.currentAdapter = null;
             this._onViewportChange = () => this.updatePosition();
+            this.translatingStartedAt = 0;
+            this.translatingExitTimer = null;
+            this.minimized = false;
+            this.menuCommandId = null;
+            this.activationTimer = null;
+            this.englishPolishPanel = null;
 
             this.bus.on("input:focus", ({
                 adapter
-            }) => this.show(adapter));
-            this.bus.on("input:blur", () => this.scheduleHide());
+            }) => {
+                clearTimeout(this.activationTimer);
+                this.minimized = false;
+                if (this.popupFrame) this.popupFrame.classList.remove("is-minimized");
+                if (SiteActivation.isEnabled()) {
+                    this.show(adapter);
+                    this.translateOnFocus(adapter);
+                } else {
+                    this.activationBadge && (this.activationBadge.style.display = "none");
+                    this.popupFrame && (this.popupFrame.style.display = "none");
+                    this.currentAdapter = adapter;
+                    this.host.style.display = "block";
+                    this.activationTimer = setTimeout(() => {
+                        const stillFocused = document.activeElement === adapter.element ||
+                            adapter.element.contains ? .(document.activeElement);
+                        if (stillFocused && adapter.getValue().trim() && !SiteActivation.isEnabled()) {
+                            this.showActivationBadge(adapter);
+                        }
+                    }, 5000);
+                }
+            });
+            this.bus.on("input:blur", () => {
+                clearTimeout(this.activationTimer);
+                if (!SiteActivation.isEnabled() && this.activationBadge) {
+                    this.activationBadge.style.display = "none";
+                    if (this.host) this.host.style.display = "none";
+                } else {
+                    this.keepVisibleAfterBlur();
+                }
+            });
             this.bus.on("input:change", ({
                 adapter
             }) => {
-                if (this.currentAdapter === adapter) {
+                if (this.currentAdapter === adapter && SiteActivation.isEnabled()) {
                     this.updateStatus(adapter);
                     if (this.suppressLiveValue !== null && adapter.getValue() === this.suppressLiveValue) {
                         this.suppressLiveValue = null;
@@ -763,7 +848,7 @@
             if (this.host || !CONFIG.toolbar.enabled) return;
 
             this.host = document.createElement("div");
-            this.host.id = "iel-toolbar-host";
+            this.host.id = "mojitto-ui-host";
             this.host.style.cssText = [
                 "position:fixed",
                 "left:0",
@@ -801,17 +886,38 @@
                         padding: 3px;
                         border: 2px dashed transparent;
                         border-radius: 13px;
+                        opacity: 1;
+                        transition: border-color .42s ease, box-shadow .42s ease, opacity .42s ease;
                     }
                     .popup-frame.is-translating {
-                        border-color: #2563eb;
-                        animation: iel-dash-pulse .75s ease-in-out infinite;
+                        border-color: #4f7cff;
+                        box-shadow: 0 0 0 2px rgba(79,124,255,.10), 0 0 14px rgba(139,92,246,.22);
+                        animation: mojitto-dash-flow 1.05s linear infinite;
                     }
-                    @keyframes iel-dash-pulse {
-                        0%, 100% { border-color: #2563eb; opacity: 1; }
-                        50% { border-color: #8b5cf6; opacity: .45; }
+                    @keyframes mojitto-dash-flow {
+                        from { border-color: #4f7cff; }
+                        50% { border-color: #a78bfa; }
+                        to { border-color: #4f7cff; }
                     }
+                    .activation-badge {
+                        display: none;
+                        align-items: center;
+                        gap: 7px;
+                        padding: 8px 12px;
+                        border: 1px solid #d8def0;
+                        border-radius: 999px;
+                        background: #fff;
+                        color: #26334d;
+                        box-shadow: 0 5px 20px rgba(15,23,42,.18);
+                        font: 600 12px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+                        cursor: pointer;
+                        transition: transform .18s ease, box-shadow .18s ease;
+                    }
+                    .activation-badge:hover { transform: translateY(-2px); box-shadow: 0 8px 24px rgba(15,23,42,.22); }
+                    .activation-badge .mark { font-size: 16px; }
                     @media (prefers-reduced-motion: reduce) {
                         .popup-frame.is-translating { animation: none; }
+                        .activation-badge { transition: none; }
                     }
                     button {
                         border: 0;
@@ -839,6 +945,7 @@
                     }
                     .preview {
                         display: none;
+                        position: relative;
                         box-sizing: border-box;
                         width: min(360px, calc(100vw - 16px));
                         margin-top: 6px;
@@ -854,45 +961,114 @@
                     }
                     .preview-title { margin-bottom: 5px; font-weight: 700; }
                     .preview-body { color: #334155; white-space: pre-wrap; }
-                    .preview-actions {
-                        display: none;
-                        gap: 6px;
-                        flex-wrap: wrap;
-                        margin-top: 9px;
+                    .toolbar-left {
+                        display: flex;
+                        align-items: center;
+                        gap: 7px;
+                        min-width: 0;
+                        flex: 1;
                     }
-                    .preview-actions.is-visible { display: flex; }
-                    .preview-actions button {
-                        padding: 6px 9px;
+                    .toolbar-label {
+                        min-width: 0;
+                        overflow: hidden;
+                        text-overflow: ellipsis;
+                        white-space: nowrap;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: #334155;
+                    }
+                    .toolbar-actions {
+                        display: none;
+                        align-items: center;
+                        gap: 5px;
+                        flex: 0 0 auto;
+                    }
+                    .toolbar-actions.is-visible { display: flex; }
+                    .toolbar-actions button {
+                        min-width: 28px;
+                        min-height: 26px;
+                        padding: 3px 5px;
+                        border-radius: 6px;
                         background: #eaf1ff;
                         color: #1e40af;
-                        font-size: 12px;
+                        font-size: 15px;
                     }
-                    .preview-actions button:hover { background: #dbeafe; }
-                    .muted { color: #64748b; }
+                    .toolbar-actions button:hover { background: #dbeafe; }
+                    .toolbar-icon {
+                        min-width: 25px; min-height: 25px; padding: 2px 4px;
+                        display: inline-flex; align-items: center; justify-content: center;
+                        flex: 0 0 auto; background: #f1f5f9; color: #172033; font-size: 15px;
+                    }
+                    .english-polish {
+                        display: none; position: fixed; box-sizing: border-box;
+                        width: min(390px, calc(100vw - 16px)); padding: 12px;
+                        border: 1px solid #cbd5e1; border-radius: 10px; background: #fff;
+                        color: #172033; box-shadow: 0 5px 22px rgba(0,0,0,.16);
+                        white-space: normal; overflow-wrap: anywhere;
+                        font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+                    }
+                    .english-polish.is-loading { border-color: #8b5cf6; animation: polish-pulse 1s ease-in-out infinite alternate; }
+                    @keyframes polish-pulse {
+                        from { box-shadow: 0 5px 18px rgba(139,92,246,.12); }
+                        to { box-shadow: 0 5px 25px rgba(139,92,246,.38); }
+                    }
+                    .english-polish-title { font-weight: 700; margin-bottom: 8px; }
+                    .english-polish-suggestion { padding: 9px; border: 1px solid #dbe3f0; border-radius: 7px; background: #f8fafc; white-space: pre-wrap; }
+                    .english-polish-explanation { margin-top: 8px; color: #475569; white-space: pre-wrap; }
+                    .english-polish-timing { margin-top: 8px; color: #64748b; font-size: 11px; font-variant-numeric: tabular-nums; }
+                    .english-polish-actions { display: flex; gap: 6px; margin-top: 10px; }
+                    .english-polish-actions button { padding: 6px 9px; background: #eaf1ff; color: #1e40af; }
+                    @media (prefers-reduced-motion: reduce) { .english-polish.is-loading { animation: none; } }
+.muted { color: #64748b; }
                 </style>
+                <button type="button" class="activation-badge" data-action="enable-site" aria-label="このサイトでMojittoを有効にする">
+                    <span class="mark">✨</span><span>Mojittoをこのサイトで有効にする</span>
+                </button>
                 <div class="popup-frame">
-                    <div class="toolbar" role="toolbar" aria-label="Input Extension Layer">
-                        <span class="brand" title="検出した言語">🌐 --</span>
-                        <button type="button" data-action="translate">翻訳</button>
-                        <button type="button" data-action="debug">状態</button>
-                        <span class="status" aria-live="polite">待機中</span>
+                    <div class="toolbar" role="toolbar" aria-label="Mojitto">
+                        <div class="toolbar-left">
+                            <button type="button" class="toolbar-icon" data-action="hide-ui" title="Mojittoを一時的に隠す" aria-label="Mojittoを一時的に隠す">➖️</button>
+                            <span class="toolbar-label" aria-live="polite">🌐 -- → -- (0 words → 0文字)</span>
+                        </div>
+                        <div class="toolbar-actions is-visible" aria-label="翻訳結果の操作">
+                            <button type="button" data-action="replace" title="翻訳結果で入力欄を置き換える" aria-label="翻訳結果で置き換える">✅</button>
+                            <button type="button" data-action="copy" title="翻訳結果をクリップボードにコピー" aria-label="翻訳結果をコピー">📋</button>
+                        </div>
                     </div>
                     <div class="preview" aria-live="polite">
                         <div class="preview-title"></div>
                         <div class="preview-body"></div>
-                        <div class="preview-actions">
-                            <button type="button" data-action="replace">入力欄に反映</button>
-                            <button type="button" data-action="copy">翻訳結果をコピー</button>
-                        </div>
                     </div>
                 </div>
+                <section class="english-polish" aria-live="polite">
+                    <div class="english-polish-title">✨ より自然な英語表現</div>
+                    <div class="english-polish-suggestion"></div>
+                    <div class="english-polish-explanation"></div>
+                    <div class="english-polish-timing" aria-live="polite"></div>
+                    <div class="english-polish-actions">
+                        <button type="button" data-action="apply-polish" title="改善した英文に置き換える">✅</button>
+                        <button type="button" data-action="copy-polish" title="改善した英文をコピー">📋</button>
+                    </div>
+                </section>
             `;
 
+            this.activationBadge = this.shadow.querySelector(".activation-badge");
             this.popupFrame = this.shadow.querySelector(".popup-frame");
             this.toolbar = this.shadow.querySelector(".toolbar");
-            this.status = this.shadow.querySelector(".status");
-            this.brand = this.shadow.querySelector(".brand");
+            this.toolbarLabel = this.shadow.querySelector(".toolbar-label");
+            this.toolbarActions = this.shadow.querySelector(".toolbar-actions");
+            this.status = {
+                set textContent(value) {
+                    this._value = value;
+                },
+                _value: ""
+            };
+            this.brand = this.toolbarLabel;
             this.preview = this.shadow.querySelector(".preview");
+            this.englishPolishPanel = this.shadow.querySelector(".english-polish");
+            this.polishSuggestionNode = this.shadow.querySelector(".english-polish-suggestion");
+            this.polishSuggestionNode = this.shadow.querySelector(".english-polish-suggestion");
+            this.lastPolish = null;
 
             this.shadow.addEventListener("click", event => {
                 const button = event.target.closest("button[data-action]");
@@ -913,50 +1089,162 @@
             this.create();
             clearTimeout(this.hideTimer);
             this.currentAdapter = adapter;
+            this.activationBadge.style.display = "none";
+            this.popupFrame.style.display = "inline-block";
             this.host.style.display = "block";
             this.updateStatus(adapter);
             this.updatePosition();
         }
 
-        scheduleHide() {
+        showActivationBadge(adapter) {
+            if (!CONFIG.toolbar.enabled || !adapter) return;
+            this.create();
             clearTimeout(this.hideTimer);
-            this.hideTimer = setTimeout(() => {
-                // ツールバー内を操作中なら表示を維持する。
-                if (this.host ? .matches(":hover")) return;
-                this.hide();
-            }, 180);
+            clearTimeout(this.liveTimer);
+            this.currentAdapter = adapter;
+            this.popupFrame.style.display = "none";
+            this.activationBadge.style.display = "inline-flex";
+            this.host.style.display = "block";
+            this.updatePosition();
+        }
+
+        enableCurrentSite() {
+            if (!SiteActivation.enableCurrentSite()) {
+                this.status.textContent = "保存できませんでした";
+                return;
+            }
+            const adapter = this.currentAdapter;
+            this.refreshTampermonkeyMenu();
+            this.show(adapter);
+            if (adapter) this.translateOnFocus(adapter);
+        }
+
+        disableCurrentSite() {
+            if (!SiteActivation.disableCurrentSite()) return;
+            this.refreshTampermonkeyMenu();
+            this.hide();
+        }
+
+        refreshTampermonkeyMenu() {
+            if (typeof GM_registerMenuCommand !== "function") return;
+            if (this.menuCommandId !== null && typeof GM_unregisterMenuCommand === "function") {
+                GM_unregisterMenuCommand(this.menuCommandId);
+            }
+            const label = SiteActivation.isEnabled() ?
+                "⛔ Mojittoをこのサイトで無効にする" :
+                "✨ Mojittoをこのサイトで有効にする";
+            this.menuCommandId = GM_registerMenuCommand(label, () => {
+                if (SiteActivation.isEnabled()) {
+                    this.disableCurrentSite();
+                } else if (SiteActivation.enableCurrentSite()) {
+                    this.refreshTampermonkeyMenu();
+                    const adapter = this.inputManager.getActive() || this.currentAdapter;
+                    if (adapter) {
+                        this.show(adapter);
+                        this.translateOnFocus(adapter);
+                    }
+                }
+            });
+        }
+
+        translateOnFocus(adapter) {
+            if (!adapter || !adapter.getValue().trim()) return;
+            clearTimeout(this.liveTimer);
+            const plugin = pluginManager.get("translate");
+            if (plugin ? .runLive) {
+                plugin.runLive(adapter, this).catch(error => {
+                    Logger.warn("フォーカス時の翻訳に失敗しました。", error);
+                    this.setTranslating(false);
+                });
+            }
+        }
+
+        keepVisibleAfterBlur() {
+            // 入力欄からフォーカスが外れても候補パネルを表示したままにする。
+            clearTimeout(this.hideTimer);
+        }
+
+        hideTemporarily() {
+            clearTimeout(this.activationTimer);
+            if (this.host) this.host.style.display = "none";
+        }
+
+
+        showEnglishPolish(suggestion, explanation, changes = [], loading = false, elapsedMs = null) {
+            if (!this.englishPolishPanel) return;
+            this.lastPolish = loading ? null : String(suggestion || "");
+            this.polishSuggestionNode.textContent = suggestion;
+            // 解説は短い本文だけを表示し、「変更ポイント」は表示しない。
+            this.englishPolishPanel.querySelector(".english-polish-explanation").textContent = explanation || "";
+            const timingNode = this.englishPolishPanel.querySelector(".english-polish-timing");
+            timingNode.textContent = loading ?
+                "Gemini Nano が応答中…" :
+                (Number.isFinite(elapsedMs) ? `Gemini Nano 応答時間: ${(elapsedMs / 1000).toFixed(2)}秒` : "");
+            this.englishPolishPanel.classList.toggle("is-loading", !!loading);
+            this.englishPolishPanel.querySelector(".english-polish-actions").style.display = loading ? "none" : "flex";
+            this.englishPolishPanel.style.display = "block";
+            this.updatePosition();
+        }
+
+        updateEnglishPolishStream(suggestion, explanation) {
+            if (!this.englishPolishPanel) return;
+            this.polishSuggestionNode = this.polishSuggestionNode || this.englishPolishPanel.querySelector(".english-polish-suggestion");
+            this.polishSuggestionNode.textContent = suggestion || "";
+            this.englishPolishPanel.querySelector(".english-polish-explanation").textContent = explanation || "";
+            this.englishPolishPanel.style.display = "block";
+        }
+
+        hideEnglishPolish() {
+            if (this.englishPolishPanel) this.englishPolishPanel.style.display = "none";
         }
 
         hide() {
             if (this.host) this.host.style.display = "none";
             this.currentAdapter = null;
             this.hidePreview();
+            this.hideEnglishPolish();
+            this.activationBadge && (this.activationBadge.style.display = "none");
         }
 
         updateStatus(adapter) {
-            if (!this.status || !adapter) return;
-            const valueLength = adapter.getValue().length;
-            this.status.textContent = `${adapter.kind} / ${valueLength}文字`;
+            if (!this.toolbarLabel || !adapter) return;
+            const value = String(adapter.getValue() || "");
+            const hasCurrentTranslation = this.lastTranslation && this.lastTranslation.sourceText === value;
+            const sourceText = hasCurrentTranslation ? this.lastTranslation.sourceText : value;
+            const targetText = hasCurrentTranslation ? this.lastTranslation.translatedText : null;
+            const words = (sourceText.match(/[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*/g) || []).length;
+            const chars = targetText == null ? value.length : String(targetText).length;
+            const source = this.detectedSource || "--";
+            const target = source === "Ja" ? "En" : source === "En" ? "Ja" : "--";
+            this.toolbarLabel.textContent = `🌐 ${source} → ${target} (${words} words → ${chars}文字)`;
         }
 
         setDetectedLanguage(sourceLanguage) {
-            if (!this.brand) return;
             const source = String(sourceLanguage || "").toLowerCase().split("-")[0];
-            const shortCode = source === "ja" ? "Ja" : source === "en" ? "En" : "--";
-            this.brand.textContent = `🌐 ${shortCode}(自動検出)`;
+            this.detectedSource = source === "ja" ? "Ja" : source === "en" ? "En" : "--";
+            if (this.currentAdapter) this.updateStatus(this.currentAdapter);
         }
 
         setTranslating(isTranslating) {
-            this.popupFrame ? .classList.toggle("is-translating", Boolean(isTranslating));
-            if (this.status && isTranslating) {
-                this.status.textContent = "翻訳中…";
-            } else if (this.status && this.currentAdapter) {
-                this.updateStatus(this.currentAdapter);
+            clearTimeout(this.translatingExitTimer);
+            if (isTranslating) {
+                this.translatingStartedAt = performance.now();
+                this.popupFrame ? .classList.add("is-translating");
+                if (this.status) this.status.textContent = "翻訳中…";
+                return;
             }
+
+            // 短い翻訳でも枠線の動きが一瞬で消えないよう、最低表示時間を設ける。
+            const elapsed = performance.now() - this.translatingStartedAt;
+            const remaining = Math.max(0, 420 - elapsed);
+            this.translatingExitTimer = setTimeout(() => {
+                this.popupFrame ? .classList.remove("is-translating");
+                if (this.status && this.currentAdapter) this.updateStatus(this.currentAdapter);
+            }, remaining);
         }
 
         scheduleLiveTranslation(adapter) {
-            if (!CONFIG.liveTranslation.enabled || !CONFIG.plugins.translation) return;
+            if (!SiteActivation.isEnabled() || !CONFIG.liveTranslation.enabled || !CONFIG.plugins.translation) return;
             clearTimeout(this.liveTimer);
             const text = adapter.getValue();
             if (!text.trim()) {
@@ -1011,6 +1299,19 @@
 
             this.host.style.left = `${left}px`;
             this.host.style.top = `${top}px`;
+
+            if (this.englishPolishPanel && this.englishPolishPanel.style.display !== "none") {
+                const mainRect = this.host.getBoundingClientRect();
+                const panelRect = this.englishPolishPanel.getBoundingClientRect();
+                let panelLeft = mainRect.right + 10;
+                if (panelLeft + panelRect.width > window.innerWidth - padding) {
+                    panelLeft = mainRect.left - panelRect.width - 10;
+                }
+                panelLeft = Utils.clamp(panelLeft, padding, Math.max(padding, window.innerWidth - panelRect.width - padding));
+                let panelTop = Utils.clamp(mainRect.top, padding, Math.max(padding, window.innerHeight - panelRect.height - padding));
+                this.englishPolishPanel.style.left = `${panelLeft}px`;
+                this.englishPolishPanel.style.top = `${panelTop}px`;
+            }
         }
 
         showPreview(title, body) {
@@ -1018,27 +1319,60 @@
             this.lastTranslation = null;
             this.preview.querySelector(".preview-title").textContent = title;
             this.preview.querySelector(".preview-body").textContent = body;
-            this.preview.querySelector(".preview-actions") ? .classList.remove("is-visible");
+            this.toolbarActions ? .classList.remove("is-visible");
             this.preview.style.display = "block";
             this.updatePosition();
         }
 
         showTranslationResult(title, body, sourceText, translatedText) {
-            this.showPreview(title, body);
+            this.showPreview("翻訳結果", body);
+            const words = (String(sourceText).match(/[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*/g) || []).length;
+            const source = this.detectedSource || "--";
+            const target = source === "Ja" ? "En" : source === "En" ? "Ja" : "--";
+            if (this.toolbarLabel) this.toolbarLabel.textContent = `🌐 ${source} → ${target} (${words} words → ${String(translatedText).length}文字)`;
             this.lastTranslation = {
                 sourceText: String(sourceText),
                 translatedText: String(translatedText)
             };
-            this.preview.querySelector(".preview-actions") ? .classList.add("is-visible");
+            this.toolbarActions ? .classList.add("is-visible");
             this.updatePosition();
         }
 
         hidePreview() {
             if (this.preview) {
                 this.preview.style.display = "none";
-                this.preview.querySelector(".preview-actions") ? .classList.remove("is-visible");
             }
+            this.toolbarActions ? .classList.remove("is-visible");
             this.lastTranslation = null;
+            this.toolbarActions ? .classList.remove("is-visible");
+        }
+
+        applyPolishedEnglish() {
+            if (!this.lastPolish) return;
+            const adapter = this.inputManager.getActive() || this.currentAdapter;
+            if (!adapter) return;
+            clearTimeout(this.liveTimer);
+            this.liveRequestId++;
+            this.suppressLiveValue = this.lastPolish;
+            adapter.setValue(this.lastPolish);
+            this.updateStatus(adapter);
+        }
+
+        async copyPolishedEnglish() {
+            if (!this.lastPolish) return;
+            try {
+                await navigator.clipboard.writeText(this.lastPolish);
+                const button = this.englishPolishPanel ? .querySelector('[data-action="copy-polish"]');
+                if (button) {
+                    const originalTitle = "改善した英文をコピー";
+                    button.title = "コピーしました";
+                    setTimeout(() => {
+                        if (button.isConnected) button.title = originalTitle;
+                    }, 1400);
+                }
+            } catch (error) {
+                Logger.warn("改善英文をコピーできませんでした。", error);
+            }
         }
 
         async copyTranslation() {
@@ -1070,6 +1404,22 @@
         }
 
         handleAction(action) {
+            if (action === "enable-site") {
+                this.enableCurrentSite();
+                return;
+            }
+            if (action === "hide-ui") {
+                this.hideTemporarily();
+                return;
+            }
+            if (action === "apply-polish") {
+                this.applyPolishedEnglish();
+                return;
+            }
+            if (action === "copy-polish") {
+                this.copyPolishedEnglish();
+                return;
+            }
             if (action === "replace") {
                 this.replaceWithTranslation();
                 return;
@@ -1100,6 +1450,7 @@
         destroy() {
             clearTimeout(this.hideTimer);
             clearTimeout(this.liveTimer);
+            clearTimeout(this.translatingExitTimer);
             window.removeEventListener("scroll", this._onViewportChange, true);
             window.removeEventListener("resize", this._onViewportChange);
             this.host ? .remove();
@@ -1127,6 +1478,171 @@
      * ブラウザ内ローカルモデル、WebLLM、任意の翻訳APIなどを
      * translationProvider として接続できるようにする。
      */
+    // Gemini Nano: セッションを再利用し、通常テキストを逐次表示する。
+    let geminiNanoSessionPromise = null;
+    let geminiNanoActiveController = null;
+    const englishPolishCache = new Map();
+
+    async function getGeminiNanoSession() {
+        if (!("LanguageModel" in self)) {
+            throw new Error("このChromeではGemini Nano Prompt API（LanguageModel）が利用できません。");
+        }
+        if (!geminiNanoSessionPromise) {
+            geminiNanoSessionPromise = (async () => {
+                const options = {
+                    expectedInputs: [{
+                        type: "text",
+                        languages: ["en", "ja"]
+                    }],
+                    expectedOutputs: [{
+                        type: "text",
+                        languages: ["en", "ja"]
+                    }]
+                };
+                const availability = await LanguageModel.availability(options);
+                if (availability === "unavailable") {
+                    throw new Error("Gemini Nanoを利用できません。Chromeの対応状況、端末性能、モデルの準備状態を確認してください。");
+                }
+                return LanguageModel.create({
+                    ...options,
+                    temperature: 0.1,
+                    topK: 1,
+                    maxOutputTokens: 96,
+                    /*
+                    initialPrompts: [{
+                        role: "system",
+                        content: "Polish English briefly. Preserve meaning and tone. Explain briefly in Japanese."
+                    }]
+                    */
+                });
+            })().catch(error => {
+                geminiNanoSessionPromise = null;
+                throw error;
+            });
+        }
+        return geminiNanoSessionPromise;
+    }
+
+    function parsePolishText(raw, fallbackInput = "") {
+        const text = String(raw || "");
+        const englishTag = "ENGLISH:";
+        const explanationTag = "EXPLANATION:";
+        const englishAt = text.indexOf(englishTag);
+        const explanationAt = text.indexOf(explanationTag);
+        if (englishAt >= 0) {
+            const englishStart = englishAt + englishTag.length;
+            const improved = text.slice(englishStart, explanationAt >= englishStart ? explanationAt : undefined).trim();
+            const explanation = explanationAt >= 0 ?
+                text.slice(explanationAt + explanationTag.length).trim() :
+                "";
+            return {
+                improved: improved || fallbackInput,
+                explanation
+            };
+        }
+        return {
+            improved: "",
+            explanation: ""
+        };
+    }
+
+    async function improveEnglishWithGeminiNano(text, onStream = () => {}) {
+        const input = String(text || "").trim();
+        if (!input) return null;
+
+        if (englishPolishCache.has(input)) {
+            const cached = { ...englishPolishCache.get(input),
+                elapsedMs: 0,
+                cached: true
+            };
+            onStream(cached.improved, cached.explanation);
+            return cached;
+        }
+
+        geminiNanoActiveController ? .abort();
+        const controller = new AbortController();
+        geminiNanoActiveController = controller;
+
+        let requestSession = null;
+        let ownsRequestSession = false;
+        try {
+            const baseSession = await getGeminiNanoSession();
+            if (typeof baseSession.clone === "function") {
+                requestSession = await baseSession.clone();
+                ownsRequestSession = true;
+            } else {
+                requestSession = baseSession;
+            }
+
+            const prompt = [
+                "Improve the following English only if needed. Keep the same meaning and tone.",
+                "Output exactly these two sections, with no preface or Markdown:",
+                "ENGLISH:",
+                "The complete improved English text.",
+                "EXPLANATION:",
+                "Simple explanation in Japanese. 最後に動物の絵文字を入れて。",
+                "",
+                "TEXT:",
+                input
+            ].join("\n");
+
+            const startedAt = performance.now();
+            let raw = "";
+            const emitProgress = () => {
+                const parsed = parsePolishText(raw, input);
+                onStream(parsed.improved, parsed.explanation);
+            };
+
+            if (typeof requestSession.promptStreaming === "function") {
+                const stream = await requestSession.promptStreaming(prompt, {
+                    signal: controller.signal
+                });
+                const reader = stream.getReader();
+                try {
+                    while (true) {
+                        const {
+                            value,
+                            done
+                        } = await reader.read();
+                        if (done) break;
+                        if (value != null) {
+                            raw += String(value);
+                            emitProgress();
+                        }
+                    }
+                } finally {
+                    reader.releaseLock ? .();
+                }
+            } else {
+                raw = await requestSession.prompt(prompt, {
+                    signal: controller.signal
+                });
+                emitProgress();
+            }
+
+            const elapsedMs = performance.now() - startedAt;
+            const parsed = parsePolishText(raw, input);
+            if (!parsed.improved) parsed.improved = String(raw || "").trim() || input;
+            const result = {
+                improved: parsed.improved,
+                explanation: parsed.explanation,
+                changes: [],
+                elapsedMs,
+                cached: false
+            };
+            englishPolishCache.set(input, result);
+            if (englishPolishCache.size > 40) {
+                englishPolishCache.delete(englishPolishCache.keys().next().value);
+            }
+            return result;
+        } finally {
+            if (ownsRequestSession && requestSession && typeof requestSession.destroy === "function") {
+                requestSession.destroy();
+            }
+            if (geminiNanoActiveController === controller) geminiNanoActiveController = null;
+        }
+    }
+
     const TranslationPlugin = {
         id: "translate",
         name: "翻訳",
@@ -1158,6 +1674,22 @@
 
                 toolbar.setTranslating(false);
                 toolbar.setDetectedLanguage(result.sourceLanguage);
+
+                if (String(result.sourceLanguage || "").toLowerCase().startsWith("en")) {
+                    toolbar.showEnglishPolish("英文を確認しています…", "より自然な表現を考えています。", [], true);
+                    improveEnglishWithGeminiNano(sourceText, (suggestion, explanation) => {
+                        if (requestId !== toolbar.liveRequestId) return;
+                        toolbar.updateEnglishPolishStream(suggestion, explanation);
+                    }).then(polish => {
+                        if (requestId !== toolbar.liveRequestId || !polish) return;
+                        toolbar.showEnglishPolish(polish.improved, polish.explanation, [], false, polish.elapsedMs);
+                    }).catch(error => {
+                        if (requestId !== toolbar.liveRequestId || error ? .name === "AbortError") return;
+                        toolbar.showEnglishPolish("英文改善を利用できません", error ? .message || "Gemini Nanoの初期化に失敗しました。");
+                    });
+                } else {
+                    toolbar.hideEnglishPolish();
+                }
 
                 if (!result.targetLanguage) {
                     if (isLive) {
@@ -1226,9 +1758,10 @@
     });
 
     function bootstrap() {
-        Logger.info("Input Extension Layerを起動します。");
+        Logger.info("Mojittoを起動します。");
 
         toolbarManager.create();
+        toolbarManager.refreshTampermonkeyMenu();
 
         if (CONFIG.plugins.translation) {
             pluginManager.register(TranslationPlugin);
@@ -1236,16 +1769,17 @@
 
         discovery.start();
 
-        Logger.info("起動完了。", {
+        Logger.info("Mojitto起動完了。", {
             plugins: pluginManager.list().map(plugin => plugin.id),
             toolbarEnabled: CONFIG.toolbar.enabled
         });
 
         // 開発者がConsoleから状態を確認できるようにする。
         // ページ側の既存変数との衝突を避けるため、専用の名前空間を使う。
-        window.__INPUT_EXTENSION_LAYER__ = {
-            version: "0.3.0",
+        window.__MOJITTO__ = {
+            version: "0.7.0",
             config: CONFIG,
+            siteActivation: SiteActivation,
             inputManager,
             pluginManager,
             toolbarManager,
