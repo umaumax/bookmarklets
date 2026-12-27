@@ -26,8 +26,23 @@ You can test this user script at https://store.line.me/stickershop/product/14358
 This adds one click search bottons(`日本語のみ`,`Only English`, `1年以内`, `アメリカ版`).
 
 ## ⭐[highlight-keywords.user.js]( https://github.com/umaumax/bookmarklets/raw/master/highlight-keywords.user.js )
-* マウスで選択 or ダブルクリックしてテキストをハイライトする
-  * 空文字を選択(空のクリック)すると変更・追加されたテキストに対しても再度処理が適用される
+* ホバーすると単語に実線の下線が引かれる(ホバー前は点線である)
+* クリックすると青い線上の言葉をコピーする
+  * その後、右上に表示される蛍光ペンアイコンをクリックすると、今そのページに存在するその文字をハイライトする(新規に現れた文字は検出し直さないので、ハイライトされないことに注意)
+    * ハイライトしたら、元の選択範囲は解除される
+* 翻訳
+  * デフォルトで翻訳機能は有効になっている
+  * 翻訳機能(`Translator API`を利用するのでローカルマシンで処理している)
+  * 元の文字の上部に表示する
+* Shiftキーで文章単位になる(`Intl.Segmenter`で検出している)
+  * 再度Shiftキーを押すとトグルとして単語単位に戻る
+* ハイライトされている範囲をホバーするとハイライト解除のアイコンがでてくる
+
+* ウェブブラウザの標準機能
+  * リンク上の文字を選択したい場合はAltキーを押しながらドラッグする
+
+💡他に追加しようと思っている機能
+翻訳結果をクリップボードにコピーできる機能
 
 ## ⭐[jira-extensions.user.js ]( https://github.com/umaumax/bookmarklets/raw/master/jira-extensions.user.js )
 for JIRA

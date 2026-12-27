@@ -6,7 +6,11 @@
 // @author       Your Name
 // @match        *://*/*
 // @exclude      *://localhost:*/*
-// @grant        none
+// @grant        GM_registerMenuCommand
+// @grant        GM_unregisterMenuCommand
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @noframes
 // ==/UserScript==
 
 function getAllIndexes(arr, val) {
@@ -131,9 +135,550 @@ const custom_css_content = colors.map((hex_color, i) => {
 const highlight_map = new Map();
 let prev_selected_color = null;
 
+// Selection preview and floating action button
+const PREVIEW_HIGHLIGHT_NAME = 'selection-preview';
+const PREVIEW_ACTIVE_HIGHLIGHT_NAME = 'selection-preview-active';
+const PREVIEW_DURATION = 1500;
+const ICON_DISPLAY_DURATION = 3000;
+let preview_timer = null;
+let icon_timer = null;
+let pending_selection = null;
+let hover_preview_range = null;
+let shift_sentence_mode = false;
+let remove_button_timer = null;
+let last_hover_x = 0;
+let last_hover_y = 0;
+const translation_enabled_initialized = GM_getValue('translation_enabled_initialized', false);
+let translation_enabled = translation_enabled_initialized
+    ? GM_getValue('translation_enabled', true)
+    : true;
+let translation_position = GM_getValue('translation_position', 'top');
+
+GM_setValue('translation_enabled', translation_enabled);
+GM_setValue('translation_enabled_initialized', true);
+let translation_timer = null;
+let translation_request_id = 0;
+let active_translation_text = null;
+const translator_map = new Map();
+let translator_initializing = false;
+
 (function() {
     'use strict';
-    add_css([custom_css_content]);
+    add_css([custom_css_content, `
+        ::highlight(${PREVIEW_HIGHLIGHT_NAME}) {
+            text-decoration: underline 2px dashed #2196f3;
+            text-underline-offset: 3px;
+            background-color: rgb(33 150 243 / 10%);
+        }
+
+        ::highlight(${PREVIEW_ACTIVE_HIGHLIGHT_NAME}) {
+            text-decoration: underline 2px solid #2196f3;
+            text-underline-offset: 3px;
+            background-color: rgb(33 150 243 / 10%);
+        }
+
+        #highlight-action-button {
+            position: fixed;
+            z-index: 2147483647;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            width: 30px;
+            height: 30px;
+            padding: 0;
+            border: 1px solid rgb(255 255 255 / 20%);
+            border-radius: 50%;
+            background: #fff;
+            color: #fff;
+            font: 14px/1 sans-serif;
+            cursor: pointer;
+            box-shadow: 0 2px 8px rgb(0 0 0 / 30%);
+        }
+
+        #highlight-action-button:hover {
+            background: #555;
+        }
+
+        #highlight-remove-button {
+            position: fixed;
+            z-index: 2147483647;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            width: 34px;
+            height: 34px;
+            padding: 5px;
+            border: 1px solid #d32f2f;
+            border-radius: 50%;
+            background: #fff;
+            color: #d32f2f;
+            cursor: pointer;
+            box-shadow: 0 2px 8px rgb(0 0 0 / 25%);
+        }
+
+        #highlight-remove-button:hover {
+            background: #ffebee;
+        }
+
+        #highlight-translation-popup {
+            position: fixed;
+            z-index: 2147483647;
+            display: none;
+            max-width: min(640px, calc(100vw - 24px));
+            max-height: 320px;
+            overflow: auto;
+            padding: 9px 12px;
+            border: 1px solid #90caf9;
+            border-radius: 7px;
+            background: #fff;
+            color: #222;
+            font: 13px/1.55 sans-serif;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+            box-shadow: 0 3px 14px rgb(0 0 0 / 22%);
+        }
+
+        #highlight-translation-popup .translation-label {
+            display: block;
+            margin-bottom: 3px;
+            color: #1976d2;
+            font-size: 11px;
+            font-weight: 600;
+        }
+    `]);
+
+    // Floating highlight button
+    const highlight_button = document.createElement('button');
+    highlight_button.id = 'highlight-action-button';
+    highlight_button.type = 'button';
+    highlight_button.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><path d="m4 17.5 11.8-11.8a2.1 2.1 0 0 1 3 3L7 20H4z" fill="#ffca28" stroke="#8d5a00" stroke-width="1.2" stroke-linejoin="round"/><path d="m14.7 6.8 3 3" stroke="#fff3cd" stroke-width="2"/><path d="m4 17.5 3 2.5-3 0z" fill="#ef8c00"/><path d="m18.2 4.9 1.1-1.1 2 2-1.1 1.1z" fill="#78909c"/></svg>';
+    highlight_button.title = '選択した文字をハイライト';
+    highlight_button.setAttribute('aria-label', '選択した文字をハイライト');
+    document.body.appendChild(highlight_button);
+
+    const highlight_remove_button = document.createElement('button');
+    highlight_remove_button.id = 'highlight-remove-button';
+    highlight_remove_button.type = 'button';
+    highlight_remove_button.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="23" height="23" aria-hidden="true"><path d="m3.2 14.2 8.8-9a2 2 0 0 1 2.9 0l5.9 5.9-9.1 9.1H7.2z" fill="#ef5350" stroke="#9b2525" stroke-width="1.2" stroke-linejoin="round"/><path d="m10.1 7.2 7.1 7.1" stroke="#fff" stroke-width="2"/><path d="m7.2 20.2 4.5-4.5" stroke="#9b2525" stroke-width="1.2"/></svg>';
+    document.body.appendChild(highlight_remove_button);
+
+    const translation_popup = document.createElement('div');
+    translation_popup.id = 'highlight-translation-popup';
+    document.body.appendChild(translation_popup);
+
+    let translation_menu_ids = [];
+    function updateTranslationMenu() {
+        translation_menu_ids.forEach(id => GM_unregisterMenuCommand(id));
+        translation_menu_ids = [];
+        translation_menu_ids.push(GM_registerMenuCommand(
+            `✏️翻訳プレビュー: ${translation_enabled ? 'ON' : 'OFF'}（クリックで切替）`,
+            () => {
+                translation_enabled = !translation_enabled;
+                GM_setValue('translation_enabled', translation_enabled);
+                updateTranslationMenu();
+                if (!translation_enabled) {
+                    clearTimeout(translation_timer);
+                    translation_request_id++;
+                    translation_popup.style.display = 'none';
+                } else {
+                    initializeTranslators();
+                    if (hover_preview_range) showHoverTranslation(hover_preview_range);
+                }
+            }
+        ));
+        translation_menu_ids.push(GM_registerMenuCommand(
+            `⏹️翻訳結果の表示位置: ${translation_position === 'top' ? '⬆️上部' : '⬇️下部'}（クリックで切替）`,
+            () => {
+                translation_position = translation_position === 'top' ? 'bottom' : 'top';
+                GM_setValue('translation_position', translation_position);
+                updateTranslationMenu();
+                if (translation_popup.style.display !== 'none' && hover_preview_range) {
+                    showTranslationPopup(translation_popup.textContent, hover_preview_range.getBoundingClientRect());
+                }
+            }
+        ));
+    }
+    updateTranslationMenu();
+    if (translation_enabled) initializeTranslators();
+
+    async function initializeTranslators() {
+        if (translator_initializing || !('Translator' in self)) return;
+        translator_initializing = true;
+        try {
+            for (const [sourceLanguage, targetLanguage] of [['ja', 'en'], ['en', 'ja']]) {
+                const pair = `${sourceLanguage}-${targetLanguage}`;
+                if (translator_map.has(pair)) continue;
+
+                const availability = await Translator.availability({ sourceLanguage, targetLanguage });
+                if (availability === 'unavailable') {
+                    throw new Error(`${pair} の翻訳は利用できません。`);
+                }
+
+                const translator = await Translator.create({
+                    sourceLanguage,
+                    targetLanguage,
+                    monitor(m) {
+                        m.addEventListener('downloadprogress', event => {
+                            if (translation_enabled && hover_preview_range) {
+                                showTranslationPopup(
+                                    `翻訳モデルをダウンロード中… ${Math.round(event.loaded * 100)}%`,
+                                    hover_preview_range.getBoundingClientRect()
+                                );
+                            }
+                        });
+                    }
+                });
+                translator_map.set(pair, translator);
+            }
+            if (translation_enabled && hover_preview_range) showHoverTranslation(hover_preview_range);
+        } catch (error) {
+            console.warn('Translator APIの初期化に失敗しました。', error);
+            if (translation_enabled && hover_preview_range) {
+                showTranslationPopup(
+                    `翻訳モデルを準備できませんでした: ${error.message || error}`,
+                    hover_preview_range.getBoundingClientRect()
+                );
+            }
+        } finally {
+            translator_initializing = false;
+        }
+    }
+
+    function hideTranslationPopup() {
+        translation_popup.style.display = 'none';
+        active_translation_text = null;
+    }
+
+    function showTranslationPopup(text, rect) {
+        translation_popup.replaceChildren();
+        /*
+        const label = document.createElement('span');
+        label.className = 'translation-label';
+        label.textContent = '⭐️翻訳';
+        translation_popup.append(label);
+        */
+        const content = document.createElement('span');
+        content.textContent = text;
+        translation_popup.append(content);
+        const width = Math.min(440, window.innerWidth - 16);
+        translation_popup.style.left = `${Math.min(Math.max(8, rect.left), window.innerWidth - width - 8)}px`;
+        translation_popup.style.display = 'block';
+        const popupHeight = translation_popup.getBoundingClientRect().height;
+        const top = translation_position === 'top'
+            ? rect.top - popupHeight - 8
+            : rect.bottom + 8;
+        translation_popup.style.top = `${Math.max(8, Math.min(top, window.innerHeight - popupHeight - 8))}px`;
+    }
+
+    function detectJapanese(text) {
+        return /[\\u3040-\\u30ff\\u3400-\\u9fff]/.test(text);
+    }
+
+    async function translateHoverText(text, requestId) {
+        if (!translation_enabled || !text.trim()) return;
+
+        if (!('Translator' in self)) {
+            if (requestId === translation_request_id && hover_preview_range) {
+                showTranslationPopup('このブラウザはTranslator APIに対応していません。Chrome 138以降をご利用ください。', hover_preview_range.getBoundingClientRect());
+            }
+            return;
+        }
+
+        let sourceLanguage = null;
+        try {
+            if ('LanguageDetector' in self) {
+                const detector = await LanguageDetector.create();
+                const detections = await detector.detect(text);
+                const detected = detections?.[0]?.detectedLanguage;
+                if (detected?.startsWith('ja')) sourceLanguage = 'ja';
+                else if (detected?.startsWith('en')) sourceLanguage = 'en';
+            }
+        } catch (error) {
+            console.debug('Language detection unavailable:', error);
+        }
+
+        if (!sourceLanguage) sourceLanguage = detectJapanese(text) ? 'ja' : 'en';
+        const targetLanguage = sourceLanguage === 'ja' ? 'en' : 'ja';
+
+        try {
+            const pair = `${sourceLanguage}-${targetLanguage}`;
+            const translator = translator_map.get(pair);
+            if (!translator) throw new Error('Tampermonkeyメニューから翻訳プレビューをONにして、翻訳モデルを準備してください。');
+
+            const translated = await translator.translate(text);
+            if (requestId !== translation_request_id || !translation_enabled || !hover_preview_range) return;
+            showTranslationPopup(translated, hover_preview_range.getBoundingClientRect());
+        } catch (error) {
+            if (requestId === translation_request_id && hover_preview_range) {
+                showTranslationPopup(`翻訳できませんでした: ${error.message || error}`, hover_preview_range.getBoundingClientRect());
+            }
+        }
+    }
+
+    function showHoverTranslation(range) {
+        if (!translation_enabled || !range) return;
+        const text = range.toString().trim();
+        if (!text) {
+            hideTranslationPopup();
+            return;
+        }
+
+        // 同じプレビュー範囲内の移動では翻訳を再実行せず、表示位置だけ更新する。
+        if (text === active_translation_text) {
+            if (translation_popup.style.display !== 'none') {
+                const label = translation_popup.querySelector('.translation-label');
+                const content = translation_popup.querySelector('span:last-child');
+                const popupText = content?.textContent || '';
+                if (popupText) showTranslationPopup(popupText, range.getBoundingClientRect());
+            }
+            return;
+        }
+
+        clearTimeout(translation_timer);
+        const requestId = ++translation_request_id;
+        active_translation_text = text;
+        hideTranslationPopup();
+        active_translation_text = text;
+        translation_timer = setTimeout(() => translateHoverText(text, requestId), 450);
+    }
+
+    function hideHighlightRemoveButton() {
+        clearTimeout(remove_button_timer);
+        highlight_remove_button.style.display = 'none';
+        hovered_highlight_text = null;
+    }
+
+    function scheduleHideHighlightRemoveButton() {
+        clearTimeout(remove_button_timer);
+        remove_button_timer = setTimeout(() => {
+            if (!highlight_remove_button.matches(':hover')) {
+                highlight_remove_button.style.display = 'none';
+                hovered_highlight_text = null;
+            }
+        }, 650);
+    }
+
+    function showHighlightRemoveButton(text, rect) {
+        clearTimeout(remove_button_timer);
+        hovered_highlight_text = text;
+        highlight_remove_button.style.left = `${Math.min(Math.max(4, rect.right - 8), window.innerWidth - 38)}px`;
+        highlight_remove_button.style.top = `${Math.max(4, rect.top + (rect.height - 34) / 2)}px`;
+        highlight_remove_button.style.display = 'flex';
+    }
+
+    let hovered_highlight_text = null;
+
+    highlight_remove_button.addEventListener('mouseenter', () => {
+        clearTimeout(remove_button_timer);
+    });
+
+    highlight_remove_button.addEventListener('mouseleave', scheduleHideHighlightRemoveButton);
+
+    highlight_remove_button.addEventListener('mousedown', event => {
+        event.preventDefault();
+        clearTimeout(remove_button_timer);
+    });
+
+    highlight_remove_button.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (hovered_highlight_text && highlight_map.has(hovered_highlight_text)) {
+            unhighlightText(hovered_highlight_text);
+        }
+        hideHighlightRemoveButton();
+    });
+
+    function hideHighlightIcon() {
+        highlight_button.style.display = 'none';
+        pending_selection = null;
+        clearTimeout(icon_timer);
+    }
+
+    function showHighlightIcon(selection, background_color) {
+        if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+            hideHighlightIcon();
+            return;
+        }
+
+        const text = selection.toString().trim();
+        if (!text) {
+            hideHighlightIcon();
+            return;
+        }
+
+        const rect = selection.getRangeAt(0).getBoundingClientRect();
+        if (!rect || (!rect.width && !rect.height)) {
+            hideHighlightIcon();
+            return;
+        }
+
+        pending_selection = { text, background_color };
+
+        highlight_button.style.left = `${Math.min(Math.max(4, rect.right + 2), window.innerWidth - 36)}px`;
+        highlight_button.style.top = `${Math.max(4, rect.top - 38)}px`;
+        highlight_button.style.display = 'flex';
+
+        clearTimeout(icon_timer);
+        icon_timer = setTimeout(hideHighlightIcon, ICON_DISPLAY_DURATION);
+    }
+
+    function getRangeAtPoint(x, y) {
+        let range = null;
+        if (document.caretPositionFromPoint) {
+            const position = document.caretPositionFromPoint(x, y);
+            if (position) {
+                range = document.createRange();
+                range.setStart(position.offsetNode, position.offset);
+                range.collapse(true);
+            }
+        } else if (document.caretRangeFromPoint) {
+            range = document.caretRangeFromPoint(x, y);
+        }
+        return range;
+    }
+
+    function getWordRangeAtPoint(x, y, expandToSentence = false) {
+        const caret = getRangeAtPoint(x, y);
+        if (!caret || !caret.startContainer || caret.startContainer.nodeType !== Node.TEXT_NODE) return null;
+
+        // Gather text from the nearest block so sentence segmentation can cross inline elements.
+        let root = caret.startContainer.parentElement;
+        while (root && root !== document.body && !/^(P|DIV|LI|BLOCKQUOTE|TD|TH|SECTION|ARTICLE|H[1-6])$/.test(root.tagName)) {
+            root = root.parentElement;
+        }
+        if (!root) root = caret.startContainer.parentElement;
+
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        const nodes = [];
+        let fullText = '';
+        let caretOffset = 0;
+        let node;
+        while ((node = walker.nextNode())) {
+            const start = fullText.length;
+            nodes.push({ node, start, end: start + node.textContent.length });
+            if (node === caret.startContainer) caretOffset = start + caret.startOffset;
+            fullText += node.textContent;
+        }
+
+        if (!fullText.trim() || !nodes.length) return null;
+
+        let segment;
+        if (expandToSentence) {
+            const segmenter = new Intl.Segmenter('ja', { granularity: 'sentence' });
+            segment = [...segmenter.segment(fullText)].find(item =>
+                caretOffset >= item.index && caretOffset <= item.index + item.segment.length
+            );
+        } else {
+            const locale = detectJapanese(fullText) ? 'ja' : 'en';
+            const segmenter = new Intl.Segmenter(locale, { granularity: 'word' });
+            segment = [...segmenter.segment(fullText)].find(item =>
+                item.isWordLike && caretOffset >= item.index && caretOffset <= item.index + item.segment.length
+            );
+        }
+
+        if (!segment) return null;
+        const rangeStart = segment.index;
+        const rangeEnd = segment.index + segment.segment.length;
+        const startEntry = nodes.find(entry => rangeStart >= entry.start && rangeStart <= entry.end);
+        const endEntry = [...nodes].reverse().find(entry => rangeEnd >= entry.start && rangeEnd <= entry.end);
+        if (!startEntry || !endEntry) return null;
+
+        const range = document.createRange();
+        range.setStart(startEntry.node, rangeStart - startEntry.start);
+        range.setEnd(endEntry.node, rangeEnd - endEntry.start);
+        return range;
+    }
+
+    function findHighlightedTextAtPoint(x, y) {
+        for (const [text, [highlight]] of highlight_map) {
+            for (const range of highlight) {
+                for (const rect of range.getClientRects()) {
+                    if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+                        return { text, rect };
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    function isPointInsideRange(range, x, y) {
+        return [...range.getClientRects()].some(rect =>
+            x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom
+        );
+    }
+
+    function updateHoverPreview(event) {
+        if (event.type === 'mousemove') {
+            last_hover_x = event.clientX;
+            last_hover_y = event.clientY;
+        }
+        if (highlight_button.contains(event.target) || translation_popup.contains(event.target)) return;
+        if (highlight_remove_button.contains(event.target)) {
+            clearTimeout(remove_button_timer);
+            return;
+        }
+
+        const highlighted = findHighlightedTextAtPoint(last_hover_x, last_hover_y);
+        if (highlighted) {
+            hideHighlightIcon();
+            showHighlightRemoveButton(highlighted.text, highlighted.rect);
+        } else if (highlight_remove_button.style.display === 'flex') {
+            scheduleHideHighlightRemoveButton();
+        }
+
+        const range = getWordRangeAtPoint(last_hover_x, last_hover_y, shift_sentence_mode);
+        if (!range || !range.toString().trim()) {
+            hover_preview_range = null;
+            CSS.highlights.delete(PREVIEW_HIGHLIGHT_NAME);
+            CSS.highlights.delete(PREVIEW_ACTIVE_HIGHLIGHT_NAME);
+            clearTimeout(translation_timer);
+            translation_request_id++;
+            hideTranslationPopup();
+            return;
+        }
+
+        hover_preview_range = range.cloneRange();
+
+        if (isPointInsideRange(hover_preview_range, last_hover_x, last_hover_y)) {
+            CSS.highlights.delete(PREVIEW_HIGHLIGHT_NAME);
+            CSS.highlights.set(PREVIEW_ACTIVE_HIGHLIGHT_NAME, new Highlight(hover_preview_range));
+            showHoverTranslation(hover_preview_range);
+        } else {
+            CSS.highlights.delete(PREVIEW_ACTIVE_HIGHLIGHT_NAME);
+            CSS.highlights.set(PREVIEW_HIGHLIGHT_NAME, new Highlight(hover_preview_range));
+            clearTimeout(translation_timer);
+            translation_request_id++;
+            hideTranslationPopup();
+        }
+    }
+
+    // Keep the selected text when the button is clicked.
+    highlight_button.addEventListener('mousedown', event => {
+        event.preventDefault();
+    });
+
+    highlight_button.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+
+        if (!pending_selection) return;
+
+        const { text, background_color } = pending_selection;
+        if (highlight_map.has(text)) {
+            unhighlightText(text);
+        } else {
+            highlightText(text, background_color);
+        }
+
+        // ハイライト適用後にブラウザの文字選択状態を解除する。
+        window.getSelection()?.removeAllRanges();
+
+        CSS.highlights.delete(PREVIEW_HIGHLIGHT_NAME);
+        CSS.highlights.delete(PREVIEW_ACTIVE_HIGHLIGHT_NAME);
+        clearTimeout(preview_timer);
+        hideHighlightIcon();
+    });
 
     function addKeywordHighlight(h, textNode, keyword) {
         var indexes = getAllIndexes(textNode.textContent, keyword);
@@ -246,40 +791,94 @@ let prev_selected_color = null;
     }
 
     function toggleHighlight(event) {
-        const selectedText = window.getSelection().toString().trim();
-        if (selectedText) {
-            let isHighlighted = highlight_map.has(selectedText);
-            if (isHighlighted) {
-                unhighlightText(selectedText);
-            } else {
-                let element = event.target;
-                const ancestors = [element]; // with a self element
-                while (element.parentNode && element.parentNode != document) {
-                    element = element.parentNode;
-                    ancestors.push(element);
-                }
+        const selection = window.getSelection();
 
-                let background_color = null;
-                for (let i = 0; i < ancestors.length; i++) {
-                    let e = ancestors[i];
-                    let background_color_text = window.getComputedStyle(e, null).getPropertyValue('background-color');
-                    let c = parse_css_rgb_text(background_color_text);
-                    if (c.a != 0) {
-                        background_color = c;
-                        break;
-                    }
-                }
+        if (!selection || selection.isCollapsed) {
+            hideHighlightIcon();
+            return;
+        }
 
-                highlightText(selectedText, background_color);
+        const selectedText = selection.toString().trim();
+        if (!selectedText) {
+            hideHighlightIcon();
+            return;
+        }
+
+        // Find the background color from the event target and its ancestors.
+        let element = event.target;
+        const ancestors = [element]; // with a self element
+        while (element.parentNode && element.parentNode != document) {
+            element = element.parentNode;
+            ancestors.push(element);
+        }
+
+        let background_color = null;
+        for (let i = 0; i < ancestors.length; i++) {
+            let e = ancestors[i];
+            let background_color_text = window.getComputedStyle(e, null).getPropertyValue('background-color');
+            let c = parse_css_rgb_text(background_color_text);
+            if (c && c.a != 0) {
+                background_color = c;
+                break;
             }
-        } else {
-            console.log("🟨🖊🔁 rerunHighLighting")
-            rerunHighLighting();
+        }
+
+        // Selection alone does not highlight. It only displays the action icon.
+        showHighlightIcon(selection, background_color);
+    }
+
+    // Shiftを押すたびに単語／文章プレビューを切り替え、文章モードでダブルクリックすると文章全体を選択してコピーする。
+    async function previewSelectedText(event) {
+        let range = hover_preview_range;
+        if (shift_sentence_mode) {
+            range = getWordRangeAtPoint(event.clientX, event.clientY, true) || range;
+            if (range) {
+                const selection = window.getSelection();
+                selection.removeAllRanges();
+                selection.addRange(range);
+            }
+        }
+        if (!range) return;
+        const text = range.toString().trim();
+        if (!text) return;
+
+        try {
+            await navigator.clipboard.writeText(text);
+        } catch (error) {
+            console.warn('クリップボードへのコピーに失敗しました。', error);
         }
     }
 
-    // NOTE: ドラッグやダブルクリックの選択された後に発火する
+    // NOTE: 選択後はアイコンを表示し、クリックされた場合のみハイライトする。
     document.addEventListener('mouseup', toggleHighlight);
+    document.addEventListener('mousemove', updateHoverPreview, { passive: true });
+    document.addEventListener('dblclick', previewSelectedText);
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Shift' && !event.repeat) {
+            shift_sentence_mode = !shift_sentence_mode;
+            updateHoverPreview(event);
+        }
+    });
+    document.addEventListener('keyup', event => {
+        if (event.key === 'Shift') updateHoverPreview(event);
+    });
+
+    // Hide the icon when clicking elsewhere.
+    document.addEventListener('mousedown', event => {
+        if (!highlight_button.contains(event.target)) {
+            hideHighlightIcon();
+        }
+        if (!highlight_remove_button.contains(event.target) && !findHighlightedTextAtPoint(event.clientX, event.clientY)) {
+            scheduleHideHighlightRemoveButton();
+        }
+    });
+
+    // Keyboard-based text selection (e.g. Shift + Arrow keys).
+    document.addEventListener('keyup', event => {
+        if (event.shiftKey || event.key.startsWith('Arrow')) {
+            toggleHighlight(event);
+        }
+    });
 
     const callback = function(mutationsList, observer) {
         for (let mutation of mutationsList) {
