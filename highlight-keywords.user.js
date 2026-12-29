@@ -166,9 +166,12 @@ let translator_initializing = false;
     'use strict';
     add_css([custom_css_content, `
         ::highlight(${PREVIEW_HIGHLIGHT_NAME}) {
+            /* 直接文字をホバーしておらず、要素の大枠内にいるときの下線表示が煩わしいため、一時的にOFF */
+            /*
             text-decoration: underline 2px dashed #2196f3;
             text-underline-offset: 3px;
             background-color: rgb(33 150 243 / 10%);
+            */
         }
 
         ::highlight(${PREVIEW_ACTIVE_HIGHLIGHT_NAME}) {
